@@ -1,0 +1,827 @@
+---
+title: "Does Combine Speed Carry Over to the Field?"
+subtitle: "Analysis of the 40-Yard Dash and Rookie Game Speed in the NFL"
+output:
+  html_document: default
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(car)
+library(leaps)
+library(lmtest)
+library(knitr)
+
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, dpi = 150)
+
+fmt <- function(x, d = 2) sprintf(paste0("%.", d, "f"), x)
+pv  <- function(p, eq = TRUE) ifelse(p < 0.001, "< 0.001",
+                                     paste0(if (eq) "= " else "", sprintf(ifelse(p < 0.1, "%.3f", "%.2f"), p)))
+
+rookies <- read_csv("rookie_speed_analysis.csv", show_col_types = FALSE) |>
+  mutate(position   = factor(position, levels = c("WR", "TE", "DB", "DL", "OL")),
+         draft_tier = factor(draft_tier, levels = c("Round 1", "Rounds 2-3", "Rounds 4-7", "Undrafted")),
+         class      = factor(draft_year))
+
+usable <- filter(rookies, plays >= 50, !is.na(forty))
+fit    <- droplevels(filter(usable, sample == "fit"))
+valid  <- filter(usable, sample == "validation")
+
+forty_bar  <- mean(fit$forty)
+weight_bar <- mean(fit$combine_weight)
+split_bar  <- mean(fit$ten_yd_split)
+fit   <- mutate(fit,   forty_c = forty - forty_bar, weight_c = combine_weight - weight_bar, split_c = ten_yd_split - split_bar)
+valid <- mutate(valid, forty_c = forty - forty_bar, weight_c = combine_weight - weight_bar, split_c = ten_yd_split - split_bar)
+n   <- nrow(fit)
+SSY <- sum((fit$speed_p95 - mean(fit$speed_p95))^2)
+
+col_pt <- adjustcolor("#2a78d6", alpha.f = 0.65)
+col_ln <- "#184f95"
+col_rf <- "grey45"
+```
+
+```{r analysis, include=FALSE}
+# ---- Sample ----
+counts <- rookies |>
+  group_by(sample) |>
+  summarise(tracked = n(), plays_50 = sum(plays >= 50), usable = sum(plays >= 50 & !is.na(forty)))
+cf <- filter(counts, sample == "fit")
+cv <- filter(counts, sample == "validation")
+miss40 <- rookies |>
+  filter(sample == "fit", plays >= 50) |>
+  group_by(has_forty = !is.na(forty)) |>
+  summarise(n = n(), weight = mean(combine_weight), round1 = mean(draft_tier == "Round 1"))
+
+# ---- Candidate predictors ----
+cands <- c("weight_c", "combine_height", "ten_yd_split", "vertical", "broad_jump",
+           "arm_length", "wing_span", "hand_size", "age", "draft_tier", "power_conf",
+           "class", "ngs_athleticism_score")
+cc   <- drop_na(fit, all_of(cands))
+r_cc <- cor(select(cc, speed_p95, forty, combine_weight, combine_height, ten_yd_split, vertical,
+                   broad_jump, arm_length, wing_span, hand_size, age, ngs_athleticism_score))
+m_full <- lm(speed_p95 ~ forty_c + position + weight_c + combine_height + ten_yd_split + vertical +
+               broad_jump + arm_length + wing_span + hand_size + age + draft_tier + power_conf +
+               class + ngs_athleticism_score, data = cc)
+vif_full <- vif(m_full)[, "GVIF"]
+
+ma  <- regsubsets(formula(m_full), data = cc, nvmax = 20, force.in = 1:5)
+sma <- summary(ma)
+P   <- rowSums(sma$which)
+
+# ---- Refinement ----
+models <- list(
+  M0 = lm(speed_p95 ~ position + weight_c, data = fit),
+  M1 = lm(speed_p95 ~ forty_c + position + weight_c, data = fit),
+  M2 = lm(speed_p95 ~ forty_c * position + weight_c, data = fit),
+  M3 = lm(speed_p95 ~ forty_c + I(forty_c^2) + position + weight_c, data = fit),
+  M4 = lm(speed_p95 ~ forty_c + I(forty_c^2) + position + weight_c + forty_c:position, data = fit),
+  M5 = lm(speed_p95 ~ forty_c + I(forty_c^2) + position + weight_c + I(weight_c^2), data = fit),
+  M6 = lm(speed_p95 ~ forty_c + I(forty_c^2) + position * weight_c, data = fit),
+  M7 = lm(speed_p95 ~ forty_c + I(forty_c^2) + position + weight_c + split_c, data = fit),
+  M8 = lm(speed_p95 ~ forty_c + I(forty_c^2) + position + weight_c + draft_tier, data = fit)
+)
+crit <- as.data.frame(t(sapply(models, function(m) {
+  SSE <- sum(resid(m)^2); p <- length(coef(m))
+  c(p = p, SSE = SSE, R2 = 1 - SSE / SSY, Adj_R2 = summary(m)$adj.r.squared,
+    AIC = n * log(SSE) - n * log(n) + 2 * p, BIC = n * log(SSE) - n * log(n) + log(n) * p,
+    PRESS = sum((resid(m) / (1 - hatvalues(m)))^2),
+    MSPR = mean((valid$speed_p95 - predict(m, valid))^2))
+})))
+tests <- list(
+  "M1 vs. M2"         = anova(models$M1, models$M2),
+  "M1 vs. M3"         = anova(models$M1, models$M3),
+  "M3 vs. M4"         = anova(models$M3, models$M4),
+  "M3 vs. M5"         = anova(models$M3, models$M5),
+  "M3 vs. M6"         = anova(models$M3, models$M6),
+  "M3 vs. M7"         = anova(models$M3, models$M7),
+  "M3 vs. M8"         = anova(models$M3, models$M8),
+  "M3 vs. M3 + cubic" = anova(models$M3, update(models$M3, . ~ . + I(forty_c^3)))
+)
+vif1 <- vif(models$M1)
+
+# ---- Final model ----
+m_final <- models$M3
+ord     <- c("(Intercept)", "forty_c", "I(forty_c^2)", "weight_c", "positionTE", "positionDB", "positionDL", "positionOL")
+sm      <- summary(m_final)
+b_all   <- coef(m_final)
+ci_b    <- confint(m_final)
+MSE     <- sm$sigma^2
+fstat   <- sm$fstatistic
+pR2_40  <- (sum(resid(models$M0)^2) - sum(resid(m_final)^2)) / sum(resid(models$M0)^2)
+
+a_h1 <- anova(models$M0, m_final)
+a_h2 <- anova(models$M3, models$M4)
+cc3  <- drop_na(fit, vertical, broad_jump)
+a_h3 <- anova(lm(speed_p95 ~ forty_c + I(forty_c^2) + position + weight_c, data = cc3),
+              lm(speed_p95 ~ forty_c + I(forty_c^2) + position + weight_c + split_c + vertical + broad_jump, data = cc3))
+vertex <- forty_bar - b_all["forty_c"] / (2 * b_all["I(forty_c^2)"])
+
+# ---- Gain per 0.1 s faster 40-yard dash ----
+b  <- b_all[c("forty_c", "I(forty_c^2)")]
+V  <- vcov(m_final)[c("forty_c", "I(forty_c^2)"), c("forty_c", "I(forty_c^2)")]
+med_forty <- tapply(fit$forty, fit$position, median)
+fc    <- med_forty - forty_bar
+slope <- b[1] + 2 * b[2] * fc
+se    <- sqrt(V[1, 1] + 4 * fc^2 * V[2, 2] + 4 * fc * V[1, 2])
+t_bon <- qt(1 - 0.05 / (2 * 5), df.residual(m_final))
+gains <- data.frame(position = names(med_forty), median_forty = med_forty,
+                    gain = -0.1 * slope, lower = -0.1 * (slope + t_bon * se), upper = -0.1 * (slope - t_bon * se))
+
+# ---- Interval estimates ----
+new <- data.frame(position = factor(c("WR", "WR", "DB", "DB", "DL", "DL"), levels = levels(fit$position)),
+                  forty    = c(4.40, 4.55, 4.40, 4.55, 4.60, 4.90),
+                  weight   = c(200, 200, 195, 195, 265, 300))
+new  <- mutate(new, forty_c = forty - forty_bar, weight_c = weight - weight_bar)
+p_ci <- predict(m_final, new, interval = "confidence")
+p_pi <- predict(m_final, new, interval = "prediction")
+
+# ---- Diagnostics ----
+e  <- resid(m_final)
+yh <- fitted(m_final)
+p  <- length(b_all)
+bp_all <- bptest(m_final)
+bp_pos <- bptest(m_final, ~ position, data = fit)
+bp_x   <- bptest(m_final, ~ forty_c + I(forty_c^2) + weight_c, data = fit)
+sw     <- shapiro.test(e)
+sd_pos <- tapply(e, fit$position, sd)
+tt     <- t.test(e ~ fit$class)
+ct     <- cor.test(e, log(fit$plays))
+
+rs      <- rstudent(m_final)
+h       <- hatvalues(m_final)
+cook    <- cooks.distance(m_final)
+t_out   <- qt(1 - 0.05 / (2 * n), n - p - 1)
+lev_cut <- 2 * p / n
+infl <- fit |>
+  mutate(rstudent = rs, leverage = h, cooks_d = cook) |>
+  arrange(desc(cooks_d))
+out_i <- which.max(abs(rs))
+lev_o <- order(h, decreasing = TRUE)
+
+# ---- Sensitivity ----
+f_final  <- speed_p95 ~ forty_c + I(forty_c^2) + position + weight_c
+drop_ids <- fit$nfl_id[abs(rs) > 2.5 | cook > 4 / n]
+m_drop   <- lm(f_final, data = filter(fit, !nfl_id %in% drop_ids))
+m_100    <- lm(f_final, data = filter(fit, plays >= 100))
+m_mean   <- lm(speed_mean ~ forty_c + I(forty_c^2) + position + weight_c, data = fit)
+a_mean   <- anova(lm(speed_mean ~ position + weight_c, data = fit), m_mean)
+w_pos    <- 1 / tapply(e, fit$position, var)[as.character(fit$position)]
+m_wls    <- lm(f_final, data = fit, weights = w_pos)
+sens     <- list("Final model (least squares)" = m_final, "Without the flagged players" = m_drop,
+                 "At least 100 plays" = m_100, "Weighted least squares by position" = m_wls,
+                 "Average per-play top speed as response" = m_mean)
+
+bc     <- MASS::boxcox(m_final, lambda = seq(-2, 4, 0.01), plotit = FALSE)
+lam    <- bc$x[which.max(bc$y)]
+lam_ci <- range(bc$x[bc$y > max(bc$y) - qchisq(0.95, 1) / 2])
+m_sq   <- lm(speed_p95^2 ~ forty_c + I(forty_c^2) + position + weight_c, data = fit)
+a_sq   <- anova(lm(speed_p95^2 ~ position + weight_c, data = fit), m_sq)
+a_sq_i <- anova(m_sq, update(m_sq, . ~ . + forty_c:position))
+bp_sq  <- bptest(m_sq, ~ position, data = fit)
+mspr_sq <- mean((valid$speed_p95 - sqrt(predict(m_sq, valid)))^2)
+
+fit_pk <- filter(fit, !is.na(peak_speed_40)) |> mutate(peak_c = peak_speed_40 - mean(peak_speed_40))
+m_pk_q <- lm(speed_p95 ~ peak_c + I(peak_c^2) + position + weight_c, data = fit_pk)
+m_fo_q <- lm(f_final, data = fit_pk)
+p_pk   <- summary(m_pk_q)$coefficients[c("peak_c", "I(peak_c^2)"), 4]
+
+# ---- Validation ----
+pred_v   <- predict(m_final, valid)
+MSPR     <- mean((valid$speed_p95 - pred_v)^2)
+R2_pred  <- cor(valid$speed_p95, pred_v)^2
+mspr_pos <- tapply((valid$speed_p95 - pred_v)^2, valid$position, mean)
+bias_pos <- tapply(valid$speed_p95 - pred_v, valid$position, mean)
+m_valid  <- lm(f_final, data = valid)
+m_all    <- lm(f_final, data = bind_rows(fit, valid))
+se_f     <- sqrt(diag(vcov(m_final)))
+se_v     <- sqrt(diag(vcov(m_valid)))
+z_diff   <- (coef(m_final) - coef(m_valid)) / sqrt(se_f^2 + se_v^2)
+```
+
+## Abstract
+
+NFL teams put great weight on the 40-yard dash at the Scouting Combine, yet earlier studies find only weak links between combine tests and later success. This report asks whether a faster 40-yard dash predicts a higher top speed in a player's rookie NFL games, using new data that pair combine results with in-game player tracking. Rookie game speed is modeled by multiple linear regression on the 40-yard dash, body mass and position for rookies from two draft classes, and the model is checked on a third class.
+
+A faster 40-yard dash is associated with higher game speed after allowing for position and body mass. The association is strongest for fast players such as receivers and defensive backs and fades for slower players, disappearing for offensive linemen. Other combine drills add no further information. Position and body mass remain the strongest predictors of game speed, and the model predicts the later draft class well.
+
+## I. Introduction
+
+### A. Background
+
+The [NFL Scouting Combine](https://thesportjournal.org/article/the-national-football-league-combine-do-performance-measures-predict-draft-status-among-nfl-draftees/) is held every February in Indianapolis. About 330 invited prospects are measured and tested in front of NFL scouts, and their results help teams decide whom to draft and in which round (Tucker and Black, 2021). The best-known test is the 40-yard dash, which starts from a three-point stance and is timed automatically, with splits at 10 and 20 yards (Clark et al., 2019).
+
+The NFL also tracks every player in every game with radio-frequency tags in the shoulder pads, a system called Next Gen Stats. The 2027 NFL Big Data Bowl releases, for the first time, combine results and combine sensor tracking together with in-game tracking for the same players (Sports Video Group, 2026). These data make it possible to compare how fast a prospect runs in a test with how fast he moves once he plays in the NFL.
+
+### B. Motivation
+
+Evidence that combine tests predict NFL success is weak and inconsistent. Kuzmits and Adams (2008) find no consistent relationship between combine tests and NFL performance for quarterbacks, running backs and receivers, apart from sprint tests for running backs. Vincent, Blissmer and Hatfield (2019) find that combine measures explain between 4% and 62% of the variance in performance, depending on position and outcome. Cook et al. (2020) find that combine measures explain about 2.6% of the variance in game performance one year later, and Ryan et al. (2026) find only a weak correlation (r = 0.19) between combine performance and 2024 rookie snap counts.
+
+These studies measure success through statistics, salary, draft order or snaps. Those outcomes depend on coaching decisions, depth charts and scheme, so a test can measure the athlete well and still relate weakly to them. Game tracking offers an outcome on the same scale as the test: how fast the player actually moves on the field.
+
+The 40-yard dash is largely a test of maximum velocity. In 260 athletes from the 2016 combine, modeled maximum velocity explains 94% of the variance in 40-yard dash times, yet football players rarely reach maximum velocity in games (Clark et al., 2019). Clark et al. (2019) also attribute part of that strong correlation to pooling athletes of very different body mass and position, and the physical demands of games differ by position group (Wellman et al., 2016). A fair test of whether combine speed carries over to the field therefore has to adjust for body mass and allow the answer to differ by position.
+
+### C. Aims and Hypotheses
+
+The study asks whether a faster 40-yard dash predicts a higher top speed in a player's rookie NFL games, after adjusting for body mass, and whether the answer differs by position. Three hypotheses are tested:
+
+1. **H1.** Faster 40-yard dash times are associated with higher rookie game speed, after adjusting for body mass and position.
+2. **H2.** The strength of this association differs by position group.
+3. **H3.** Once the 40-yard dash is in the model, the 10-yard split, vertical jump and broad jump add little further information.
+
+A multiple linear regression model is built on the 2023 and 2024 draft classes and validated on the 2025 class. Sections II to IV focus on the final model; the steps used to select, check and validate it are given in Appendices A to D.
+
+## II. Methods
+
+### A. Data and Study Design
+
+The data are the [NFL Big Data Bowl 2027](https://www.kaggle.com/competitions/nfl-big-data-bowl-2027/data) files (National Football League, 2026). They hold combine results, player and draft information, combine sensor tracking and in-game NGS tracking for 510 prospects from the 2023, 2024 and 2025 draft classes in five position groups: wide receivers (WR), tight ends (TE), defensive backs (DB), defensive linemen (DL) and offensive linemen (OL). NGS records each player's location, speed and acceleration 10 times per second from radio-frequency tags in the shoulder pads. The study is observational and retrospective. Every variable is defined in Appendix E.
+
+The unit of analysis is the player in his rookie regular season, so each player contributes one observation. Preseason and playoff games are removed. A player is included if he has at least 50 regular-season rookie plays and a recorded 40-yard dash time. Of the `r sum(counts$tracked)` rookies tracked in regular-season games, `r sum(counts$plays_50)` reach 50 plays and `r sum(counts$usable)` of those have a 40-yard dash time. The 2023 and 2024 classes form the fit sample (n = `r n`) and the 2025 class forms the validation sample (n = `r nrow(valid)`), as shown in Table 1.
+
+```{r table1}
+tab1 <- table(usable$sample, usable$position)
+tibble(Sample = c("Fit", "Validation"), `Draft classes` = c("2023, 2024", "2025")) |>
+  bind_cols(as.data.frame.matrix(tab1[c("fit", "validation"), ])) |>
+  mutate(Total = rowSums(tab1[c("fit", "validation"), ])) |>
+  kable(caption = "Table 1. Players in the fit and validation samples, by position group.")
+```
+
+### B. Variables
+
+The response is **rookie game speed** (Y, in yd/s): the 95th percentile of a player's per-play top speed over his rookie regular-season plays. For each play, the player's top speed is the largest tracked speed during that play. The 95th percentile describes speeds a player reaches repeatedly while staying robust to a single sensor spike.
+
+The final model uses three predictors:
+
+- **40-yard dash time** (s), centered at the fit-sample mean of `r fmt(forty_bar, 3)` s;
+- **body mass** (lb), centered at the fit-sample mean of `r fmt(weight_bar, 1)` lb;
+- **position group**, with WR as the reference level, giving indicator variables for TE, DB, DL and OL.
+
+### C. Preliminary Model
+
+The preliminary model is the first-order regression of Y on the 40-yard dash, position and body mass together with twelve further candidates: height, 10-yard split, vertical jump, broad jump, arm length, wingspan, hand size, age at the combine, draft tier, conference tier, draft class and the NGS athleticism score (Next Gen Stats, 2020; Associated Press, 2025). The 3-cone drill, short shuttle and bench press are not used because more than 60% of their values are missing.
+
+The model is reduced in three steps, following the model-building strategy of Kutner et al. (2005). The 40-yard dash and position are kept in every candidate model because they define the research question. Best-subsets regression then screens the other first-order candidates using adjusted R², Mallows' C~p~ and BIC, and keeps body mass. Finally, interactions and curved terms are tested with partial F tests, and the shortlisted models are compared on AIC, BIC, PRESS and their prediction error for the 2025 class; this step adds a squared 40-yard dash term. Residual plots, influence measures and variance inflation factors show no serious problems apart from a larger residual spread for linemen. Details are given in Appendices A to D.
+
+### D. Final Model
+
+The **final model** is
+
+$$Y_i = \beta_0 + \beta_1 F_i + \beta_2 F_i^2 + \beta_3 W_i + \gamma_{TE} P_{TE,i} + \gamma_{DB} P_{DB,i} + \gamma_{DL} P_{DL,i} + \gamma_{OL} P_{OL,i} + \varepsilon_i$$
+
+where
+
+- $Y_i$ is the rookie game speed of player $i$ (yd/s);
+- $F_i$ is his 40-yard dash time minus `r fmt(forty_bar, 3)` s;
+- $W_i$ is his body mass minus `r fmt(weight_bar, 1)` lb;
+- $P_{TE,i}$, $P_{DB,i}$, $P_{DL,i}$ and $P_{OL,i}$ equal 1 if player $i$ is in that position group and 0 otherwise, so WR is the reference group;
+- $\varepsilon_i \sim iid\,N(0, \sigma^2)$, $i = 1, 2, \ldots, `r n`$, and $\beta_0, \ldots, \beta_3$, the four $\gamma$ coefficients and $\sigma^2$ are the unknown model parameters.
+
+Because of the squared term, the effect of the 40-yard dash depends on how fast the player is. The change in expected game speed for a 0.1 s faster 40-yard dash at a centered time $F$ is $-0.1(\beta_1 + 2\beta_2 F)$.
+
+### E. Tests, Intervals and Software
+
+All tests are two-sided with $\alpha = 0.05$.
+
+1. **H1** is tested with a general linear F test of $H_0: \beta_1 = \beta_2 = 0$, comparing the final model with the same model without the 40-yard dash terms.
+2. **H2** is tested by adding four 40-yard dash × position interaction terms, with $H_0$ that all four are 0.
+3. **H3** is tested by adding the 10-yard split, vertical jump and broad jump, with $H_0$ that all three coefficients are 0. This test uses the `r nrow(cc3)` fit-sample players with all three measures.
+
+The gain in game speed for a 0.1 s faster 40-yard dash is estimated at each position's median 40-yard dash time. Bonferroni joint 95% confidence intervals are used for these five estimates, with multiplier $t(1 - 0.05/10;\ `r df.residual(m_final)`) = `r fmt(t_bon, 3)`$. Confidence intervals for mean game speed and 95% prediction intervals for new prospects are also reported.
+
+The model assumptions are checked with residual plots, the Breusch–Pagan test for constant variance (Breusch and Pagan, 1979) and the Shapiro–Wilk test for normality (Shapiro and Wilk, 1965). Outliers are flagged with studentized deleted residuals against the Bonferroni cut-off $t(1 - 0.05/`r 2 * n`;\ `r n - p - 1`) = `r fmt(t_out, 2)`$, high leverage against $2p/n = `r fmt(lev_cut, 3)`$, influence with Cook's distance, and multicollinearity with variance inflation factors (Appendices B and D). The model is validated by its mean squared prediction error (MSPR) for the 2025 class (Appendix C).
+
+The analysis is carried out in R `r paste(R.version$major, R.version$minor, sep = ".")` (R Core Team, 2024) with the tidyverse, car, leaps and lmtest packages (Wickham et al., 2019; Fox and Weisberg, 2019; Lumley, 2020; Zeileis and Hothorn, 2002). This R Markdown file reproduces every number, table and figure in the report; the code is listed in Appendix F.
+
+## III. Results and Discussion
+
+### A. The Final Fitted Model
+
+The least squares fit of the final model to the `r n` rookies in the fit sample is
+
+$$\hat{Y} = `r fmt(b_all[1], 3)` - `r fmt(-b_all["forty_c"], 3)`\,F + `r fmt(b_all["I(forty_c^2)"], 3)`\,F^2 - `r fmt(-b_all["weight_c"], 4)`\,W - `r fmt(-b_all["positionTE"], 3)`\,P_{TE} - `r fmt(-b_all["positionDB"], 3)`\,P_{DB} - `r fmt(-b_all["positionDL"], 3)`\,P_{DL} - `r fmt(-b_all["positionOL"], 3)`\,P_{OL}$$
+
+with MSE = `r fmt(MSE, 3)` ($\sqrt{MSE}$ = `r fmt(sm$sigma, 3)` yd/s), R² = `r fmt(sm$r.squared, 3)` and adjusted R² = `r fmt(sm$adj.r.squared, 3)` (F = `r fmt(fstat[1], 1)` on `r fstat[2]` and `r fstat[3]` degrees of freedom, p `r pv(pf(fstat[1], fstat[2], fstat[3], lower.tail = FALSE))`). Table 2 gives the estimates.
+
+```{r table2}
+co <- sm$coefficients[ord, ]
+dg <- ifelse(ord == "weight_c", 4, 3)
+tibble(Term     = c("Intercept (WR at mean F and W)", "F (s)", "F² (s²)", "W (lb)", "TE", "DB", "DL", "OL"),
+       Estimate = fmt(co[, 1], dg),
+       SE       = fmt(co[, 2], dg),
+       t        = fmt(co[, 3], 2),
+       p        = pv(co[, 4], FALSE),
+       `95% CI` = paste0("(", fmt(ci_b[ord, 1], dg), ", ", fmt(ci_b[ord, 2], dg), ")")) |>
+  kable(align = "lrrrrr",
+        caption = paste0("Table 2. Estimated coefficients of the final model (n = ", n, "). F is the 40-yard dash time minus ",
+                         fmt(forty_bar, 3), " s and W is body mass minus ", fmt(weight_bar, 1), " lb."))
+```
+
+Position explains most of the variation in game speed. At the same 40-yard dash time and body mass, offensive linemen are `r fmt(-b_all["positionOL"], 2)` yd/s slower in games than wide receivers, and defensive backs are `r fmt(-b_all["positionDB"], 2)` yd/s slower. Body mass matters beyond the 40-yard dash: each extra 10 lb goes with `r fmt(-10 * b_all["weight_c"], 3)` yd/s lower game speed (95% CI `r fmt(-10 * ci_b["weight_c", 2], 3)` to `r fmt(-10 * ci_b["weight_c", 1], 3)`). The two 40-yard dash terms explain `r fmt(100 * pR2_40, 1)`% of the variation left after position and body mass are taken into account.
+
+The intercept is the expected game speed of a wide receiver with a `r fmt(forty_bar, 3)` s 40-yard dash and a body mass of `r fmt(weight_bar, 0)` lb. No wide receiver in the data is that slow and heavy, so the intercept only anchors the model.
+
+### B. Tests of the Hypotheses
+
+```{r table3}
+h_tests <- list(a_h1, a_h2, a_h3)
+tibble(Hypothesis     = c("H1", "H2", "H3"),
+       `Terms tested` = c("F and F²", "Four F × position terms", "10-yard split, vertical, broad jump"),
+       F        = sapply(h_tests, function(a) fmt(a$F[2], 2)),
+       df       = sapply(h_tests, function(a) paste0(a$Df[2], ", ", a$Res.Df[2])),
+       p        = sapply(h_tests, function(a) pv(a$`Pr(>F)`[2], FALSE)),
+       Decision = ifelse(sapply(h_tests, function(a) a$`Pr(>F)`[2]) < 0.05, "Reject H₀", "Do not reject H₀")) |>
+  kable(align = "llrrrl",
+        caption = paste0("Table 3. Tests of the three hypotheses (fit sample, α = 0.05). H3 is tested on the ",
+                         nrow(cc3), " players with all three drills."))
+```
+
+**H1 is supported.** Faster 40-yard dash times are associated with higher rookie game speed after adjusting for position and body mass.
+
+**H2 is not supported.** Once the squared term is in the model, separate 40-yard dash slopes for each position add nothing. Without the squared term, the same interaction test gives F = `r fmt(tests[["M1 vs. M2"]]$F[2], 2)` on `r tests[["M1 vs. M2"]]$Df[2]` and `r tests[["M1 vs. M2"]]$Res.Df[2]` degrees of freedom (p `r pv(tests[["M1 vs. M2"]][["Pr(>F)"]][2])`). The apparent differences between positions are explained by how fast the players are, not by the position itself.
+
+**H3 is consistent with the data.** The 10-yard split, vertical jump and broad jump add no information once the 40-yard dash is in the model.
+
+### C. How Much a Faster 40-Yard Dash Is Worth
+
+The squared term means that a faster 40-yard dash is worth most to players who are already fast. Figure 1 shows the fitted curves within each position, and Figure 2 shows the estimated gain in game speed for a 0.1 s faster 40-yard dash across the range of 40-yard dash times. Table 4 gives that gain at each position's median time.
+
+```{r fig1, fig.width=11, fig.height=3.5, fig.cap=paste0("Figure 1. Rookie game speed against 40-yard dash time for the ", n, " players in the fit sample, by position. Each line is the final model at that position's mean body mass, with its 95% confidence band. Every panel spans 1.1 s on the horizontal axis and 3.2 yd/s on the vertical axis, so the slopes can be compared across panels.")}
+par(mfrow = c(1, 5), mar = c(4.2, 2.2, 2, 0.6), oma = c(0, 2.6, 0, 0), las = 1)
+for (pos in levels(fit$position)) {
+  d  <- filter(fit, position == pos)
+  xm <- mean(range(d$forty)); ym <- mean(range(d$speed_p95))
+  plot(d$forty, d$speed_p95, pch = 16, col = col_pt, xlim = xm + c(-0.55, 0.55), ylim = ym + c(-1.6, 1.6),
+       xlab = "40-yard dash (s)", ylab = "", main = paste0(pos, " (n = ", nrow(d), ")"))
+  grid(col = "grey90", lty = 1)
+  xp <- seq(min(d$forty), max(d$forty), length.out = 50)
+  nd <- data.frame(forty_c = xp - forty_bar, weight_c = mean(d$combine_weight) - weight_bar,
+                   position = factor(pos, levels = levels(fit$position)))
+  ci <- predict(m_final, nd, interval = "confidence")
+  polygon(c(xp, rev(xp)), c(ci[, "lwr"], rev(ci[, "upr"])), col = adjustcolor("#cde2fb", 0.6), border = NA)
+  lines(xp, ci[, "fit"], col = col_ln, lwd = 2)
+}
+mtext("Rookie game speed (yd/s)", side = 2, outer = TRUE, line = 1, las = 0, cex = 0.8)
+```
+
+```{r fig2, fig.width=8, fig.height=4.7, fig.cap=paste0("Figure 2. Estimated gain in rookie game speed for a 0.1 s faster 40-yard dash, by 40-yard dash time, with a pointwise 95% confidence band. Points mark each position's median 40-yard dash time; tick marks along the bottom show the ", n, " players' times.")}
+xs  <- seq(min(fit$forty), max(fit$forty), length.out = 200)
+xc  <- xs - forty_bar
+g   <- -0.1 * (b[1] + 2 * b[2] * xc)
+gse <- 0.1 * sqrt(V[1, 1] + 4 * xc^2 * V[2, 2] + 4 * xc * V[1, 2])
+t95 <- qt(0.975, df.residual(m_final))
+par(mar = c(4.2, 4.8, 1.5, 1), las = 1)
+plot(xs, g, type = "n", ylim = c(-0.13, 0.30), xlab = "40-yard dash time (s)",
+     ylab = "Gain in game speed per 0.1 s\nfaster 40-yard dash (yd/s)")
+polygon(c(xs, rev(xs)), c(g - t95 * gse, rev(g + t95 * gse)), col = "#cde2fb", border = NA)
+abline(h = 0, col = col_rf)
+lines(xs, g, col = col_ln, lwd = 2)
+points(med_forty, -0.1 * slope, pch = 16, col = col_ln)
+text(med_forty, -0.1 * slope, names(med_forty), pos = c(3, 1, 1, 3, 3), cex = 0.75, col = "grey20")
+rug(fit$forty, col = "grey60")
+```
+
+```{r table4}
+gains |>
+  arrange(desc(gain)) |>
+  transmute(Position = position,
+            `Median 40-yard dash (s)` = fmt(median_forty, 2),
+            `Gain (yd/s)` = fmt(gain, 3),
+            `Joint 95% CI (yd/s)` = paste0("(", fmt(lower, 3), ", ", fmt(upper, 3), ")")) |>
+  kable(align = "lrrr", row.names = FALSE,
+        caption = "Table 4. Gain in rookie game speed for a 0.1 s faster 40-yard dash at each position's median time, with Bonferroni joint 95% confidence intervals.")
+```
+
+For a typical wide receiver, a 0.1 s faster 40-yard dash goes with about `r fmt(gains["WR", "gain"], 2)` yd/s (`r fmt(gains["WR", "gain"] * 3600 / 1760, 2)` mph) more game speed. The gain shrinks steadily for slower players and reaches zero near `r fmt(vertex, 2)` s. For offensive linemen, the gain cannot be distinguished from zero. Few players run slower than `r fmt(vertex, 2)` s, so the slight upturn of the curve beyond that point should not be interpreted.
+
+### D. Interval Estimates for Typical Prospects
+
+```{r table5}
+tibble(Position          = as.character(new$position),
+       `40-yard dash (s)` = fmt(new$forty, 2),
+       `Body mass (lb)`   = new$weight,
+       `Estimate (yd/s)`  = fmt(p_ci[, "fit"], 2),
+       `95% CI`           = paste0("(", fmt(p_ci[, "lwr"], 2), ", ", fmt(p_ci[, "upr"], 2), ")"),
+       `95% PI`           = paste0("(", fmt(p_pi[, "lwr"], 2), ", ", fmt(p_pi[, "upr"], 2), ")")) |>
+  kable(align = "lrrrrr",
+        caption = paste0("Table 5. Estimated mean game speed (95% CI) and 95% prediction interval (PI) for a new rookie, from the final model (n = ", n, ")."))
+```
+
+Mean game speed is estimated precisely: each confidence interval is about ±`r fmt(mean(p_ci[, "upr"] - p_ci[, "fit"]), 2)` yd/s wide. A single new rookie is much harder to predict, with prediction intervals of about ±`r fmt(mean(p_pi[, "upr"] - p_pi[, "fit"]), 2)` yd/s. A wide receiver who runs 4.40 s is expected to be `r fmt(p_ci[1, "fit"] - p_ci[2, "fit"], 2)` yd/s faster in games than one who runs 4.55 s, but that gap is small next to the spread between individual players.
+
+### E. Model Checks and Validation
+
+The model's assumptions hold reasonably well (Appendix D). The residuals show no remaining curvature against the fitted values, the 40-yard dash or body mass, and the Shapiro–Wilk test does not reject normality (p `r pv(sw$p.value)`). The residual spread is larger for linemen (residual standard deviation `r fmt(sd_pos["DL"], 2)` yd/s for DL and `r fmt(sd_pos["OL"], 2)` yd/s for OL, against `r fmt(min(sd_pos[c("WR", "TE", "DB")]), 2)`–`r fmt(max(sd_pos[c("WR", "TE", "DB")]), 2)` yd/s for the other groups; Breusch–Pagan test by position p `r pv(bp_pos$p.value)`). Weighted least squares with a separate variance for each position gives nearly the same coefficients, and the squared term stays significant (p `r pv(summary(m_wls)$coefficients["I(forty_c^2)", 4])`). A Box–Cox analysis points to squaring game speed; doing so evens out the spread but leads to the same conclusions and slightly worse predictions for the 2025 class, so game speed is not transformed.
+
+One player is an outlier: an offensive lineman whose studentized deleted residual (`r fmt(rs[out_i], 2)`) exceeds the Bonferroni cut-off (`r fmt(t_out, 2)`). There is no evidence of a recording error, so he is kept. High leverage (above 2p/n = `r fmt(lev_cut, 3)`) is found for `r sum(h > lev_cut)` players, mostly the slowest and heaviest linemen. No player is influential: the largest Cook's distance is `r fmt(max(cook), 2)`, far below the median of the F(`r p`, `r n - p`) distribution (`r fmt(qf(0.5, p, n - p), 2)`). The conclusions are unchanged when the `r length(drop_ids)` players with the largest residuals or Cook's distances are removed, when the play minimum is raised to 100, and when the 40-yard dash is replaced by the peak sensor speed from the combine. Among the first-order terms, the 40-yard dash and body mass overlap because both differ strongly between positions (variance inflation factors `r fmt(vif1["forty_c", "GVIF"], 1)` and `r fmt(vif1["weight_c", "GVIF"], 1)`); this inflates their standard errors, but both remain significant.
+
+The model predicts the 2025 class well (Appendix C). Its mean squared prediction error is `r fmt(MSPR, 3)`, compared with an MSE of `r fmt(MSE, 3)` in the fit sample, and the predictions explain `r fmt(100 * R2_pred, 1)`% of the variation in the 2025 rookies' game speed. Refitted on the 2025 class alone, the 40-yard dash terms keep their signs but are weaker (`r fmt(coef(m_valid)["forty_c"], 2)` and `r fmt(coef(m_valid)["I(forty_c^2)"], 2)`, with standard errors of `r fmt(se_v["forty_c"], 2)` and `r fmt(se_v["I(forty_c^2)"], 2)`).
+
+### F. Discussion
+
+Combine speed does carry over to the field, but modestly and mostly for faster players. This adds to earlier work that found weak links between combine tests and NFL success (Kuzmits and Adams, 2008; Cook et al., 2020; Ryan et al., 2026). Those studies measure success through statistics, salary or snaps, which depend on coaching decisions. With a physical outcome measured on the same scale as the test, a clear association appears. Even so, after position and body mass are accounted for, the 40-yard dash explains only about `r fmt(100 * pR2_40, 0)`% of the remaining variation in rookie game speed.
+
+The curvature fits what the 40-yard dash measures. Clark et al. (2019) show that 40-yard dash times are largely determined by maximum velocity, and they note that football players rarely reach maximum velocity in games. Receivers and defensive backs run in open space and come closest to top speed, so their 40-yard dash time translates into game speed. Offensive linemen rarely sprint, so a faster 40-yard dash adds almost nothing to their game speed. This matches the position-specific game demands described by Wellman et al. (2016). The data suggest that the differences between positions come from speed level and role rather than from position labels themselves.
+
+Other combine drills add nothing once the 40-yard dash is known (H3). The 10-yard split, vertical jump and broad jump are strongly correlated with the 40-yard dash (r between `r fmt(min(r_cc["forty", c("ten_yd_split", "vertical", "broad_jump")]), 2)` and `r fmt(max(r_cc["forty", c("ten_yd_split", "vertical", "broad_jump")]), 2)`), so they carry little separate information about game speed. Body mass, however, keeps its own association: among players with the same 40-yard dash time and position, heavier rookies are slower in games.
+
+Several limitations apply:
+
+- **Observational data.** The results describe associations, not causal effects.
+- **Selection.** Rookies with fewer than 50 plays are excluded, and `r miss40$n[!miss40$has_forty]` eligible fit-class rookies have no 40-yard dash time. Those `r miss40$n[!miss40$has_forty]` are slightly heavier (`r fmt(miss40$weight[!miss40$has_forty], 0)` vs. `r fmt(miss40$weight[miss40$has_forty], 0)` lb) and more often first-round picks (`r fmt(100 * miss40$round1[!miss40$has_forty], 0)`% vs. `r fmt(100 * miss40$round1[miss40$has_forty], 0)`%) than the players analyzed.
+- **Role.** Game speed also reflects scheme and assignment. First-round picks run slightly slower in games than their combine results predict (draft tier p `r pv(tests[["M3 vs. M8"]][["Pr(>F)"]][2])` when added to the final model), but adding draft tier makes predictions for the 2025 class worse, so it is not kept.
+- **Small groups.** Only `r sum(fit$position == "TE")` tight ends are in the fit sample.
+- **Effect size.** The weaker 40-yard dash effect in the 2025 class suggests the true effect may be smaller than the fit-sample estimate.
+- **Units and dates.** Tracking speeds are taken to be in yards per second, the NGS convention, and the end of the 2025 regular season is taken as January 4, 2026.
+
+The aims of the study are met: the 40-yard dash is linked to rookie game speed, the strength of the link depends on speed level rather than on position itself, and the other drills add nothing. A follow-up could do two things differently: measure game speed only on plays where the player runs a route or chases the ball, to reduce the effect of role, and model play-level speeds with a mixed model rather than one summary per player.
+
+## IV. Conclusions
+
+A faster 40-yard dash at the NFL Scouting Combine goes with a higher top speed in a player's rookie NFL games, even after allowing for his position and body mass. The link is strongest for fast players such as wide receivers and defensive backs, where a 0.1 s faster 40-yard dash goes with about `r fmt(gains["WR", "gain"], 2)` yd/s more game speed. It weakens steadily for slower players and disappears for offensive linemen, who rarely sprint in games. Differences between positions are explained by this speed gradient rather than by separate effects for each position. The 10-yard split, vertical jump and broad jump add nothing once the 40-yard dash is known.
+
+The model, built on the 2023 and 2024 draft classes, predicts the 2025 class well, although the 40-yard dash effect is weaker in that class. Together, position, body mass and the 40-yard dash explain `r fmt(100 * sm$r.squared, 0)`% of the variation in rookie game speed (R² = `r fmt(sm$r.squared, 3)`, MSE = `r fmt(MSE, 3)`; the fitted model is given in Section III.A). One outlying offensive lineman is kept, because the results do not change when he and the other flagged players are removed. Position and body mass remain far stronger predictors of game speed than the 40-yard dash, and individual rookies vary widely around their predicted speed. For scouts, the 40-yard dash is most informative about receivers and defensive backs and carries little information about how fast an offensive lineman will move in games.
+
+## V. References
+
+- Associated Press (2025, February 27). NFL NextGen Stats team unveils new tool to help fans better understand combine results. *KPRC Click2Houston*. [Link](https://www.click2houston.com/tech/2025/02/27/nfl-nextgen-stats-team-unveils-new-tool-to-help-fans-better-understand-combine-results/)
+- Breusch, T. S., and Pagan, A. R. A simple test for heteroscedasticity and random coefficient variation. *Econometrica*, 1979, 47(5), 1287–1294.
+- Clark, K. P., Rieger, R. H., Bruno, R. F., and Stearne, D. J. The National Football League Combine 40-yd dash: How important is maximum velocity? *Journal of Strength and Conditioning Research*, 2019, 33(6), 1542–1550. [doi:10.1519/JSC.0000000000002081](https://doi.org/10.1519/JSC.0000000000002081)
+- Cook, J., Ryan, G. A., Snarr, R. L., and Rossi, S. The relationship between the National Football League Scouting Combine and game performance over a 5-year period. *Journal of Strength and Conditioning Research*, 2020, 34(9), 2492–2499. [doi:10.1519/JSC.0000000000003676](https://doi.org/10.1519/JSC.0000000000003676)
+- Fox, J., and Weisberg, S. (2019). *An R Companion to Applied Regression* (3rd ed.). Sage, Thousand Oaks, CA.
+- Kutner, M. H., Nachtsheim, C. J., Neter, J., and Li, W. (2005). *Applied Linear Statistical Models* (5th ed.). McGraw-Hill/Irwin, New York.
+- Kuzmits, F. E., and Adams, A. J. The NFL combine: Does it predict performance in the National Football League? *Journal of Strength and Conditioning Research*, 2008, 22(6), 1721–1727. [Link](https://ngdc.cncb.ac.cn/openlb/publication/OLB-PM-18841077)
+- Lumley, T. (2020). *leaps: Regression subset selection* (R package version 3.1).
+- National Football League (2026). *NFL Big Data Bowl 2027* [Data set]. Kaggle. [Link](https://www.kaggle.com/competitions/nfl-big-data-bowl-2027/data)
+- National Football League (n.d.). *NFL Next Gen Stats: Performance tracking data*. NFL Football Operations. [Link](https://operations.nfl.com/gameday/technology/nfl-next-gen-stats/)
+- Next Gen Stats (2020). Next Gen Stats Draft Model can predict prospects' pro success. *NFL.com*. [Link](https://www.nfl.com/news/next-gen-stats-draft-model-can-predict-prospects-pro-success-0ap3000001103347)
+- R Core Team (2024). *R: A language and environment for statistical computing*. R Foundation for Statistical Computing, Vienna.
+- Ryan, G. A., Harvey, K., Campbell, E., Shoebridge, M., Overby, L., Sauer, J., and Herron, R. L. Relationship between the National Football League (NFL) Combine measurables and playing time in the 2024 NFL rookie class. *The Sport Journal*, 2026. [Link](https://thesportjournal.org/article/relationship-between-the-national-football-league-nfl-combine-measurables-and-playing-time-in-the-2024-nfl-rookie-class/)
+- Shapiro, S. S., and Wilk, M. B. An analysis of variance test for normality (complete samples). *Biometrika*, 1965, 52(3–4), 591–611.
+- Sports Video Group (2026, October 8). NFL announces ninth annual Big Data Bowl, powered by AWS. [Link](https://www.sportsvideo.org/2026/10/08/nfl-announces-ninth-annual-big-data-bowl-powered-by-aws/)
+- Tucker, R., and Black, W. J. The National Football League Combine: Do performance measures predict draft status among NFL draftees? *The Sport Journal*, 2021. [Link](https://thesportjournal.org/article/the-national-football-league-combine-do-performance-measures-predict-draft-status-among-nfl-draftees/)
+- Vincent, L. M., Blissmer, B. J., and Hatfield, D. L. National Scouting Combine scores as performance predictors in the National Football League. *Journal of Strength and Conditioning Research*, 2019, 33(1), 104–111. [doi:10.1519/JSC.0000000000002937](https://doi.org/10.1519/JSC.0000000000002937)
+- Wellman, A. D., Coad, S. C., Goulet, G. C., and McLellan, C. P. Quantification of competitive game demands of NCAA Division I college football players using global positioning systems. *Journal of Strength and Conditioning Research*, 2016, 30(1), 11–19. [Link](https://pubmed.ncbi.nlm.nih.gov/26382134/)
+- Wickham, H., et al. Welcome to the tidyverse. *Journal of Open Source Software*, 2019, 4(43), 1686.
+- Zeileis, A., and Hothorn, T. Diagnostic checking in regression relationships. *R News*, 2002, 2(3), 7–10.
+
+## VI. Appendix
+
+### A. Diagnostics for Predictors
+
+#### 1. Sample
+
+Of the `r cf$tracked` rookies from the 2023 and 2024 classes tracked in regular-season games, `r cf$tracked - cf$plays_50` have fewer than 50 plays and `r cf$plays_50 - cf$usable` of the remaining `r cf$plays_50` have no 40-yard dash time, leaving `r cf$usable` in the fit sample. Of the `r cv$tracked` rookies from the 2025 class tracked in regular-season games, `r cv$usable` meet the same rules and form the validation sample. Fit-sample players have a median of `r median(fit$plays)` regular-season plays (interquartile range `r fmt(quantile(fit$plays, 0.25), 0)` to `r fmt(quantile(fit$plays, 0.75), 0)`).
+
+#### 2. Distributions by position
+
+```{r tableA1}
+fit |>
+  group_by(Position = as.character(position)) |>
+  summarise(n = n(), y_m = mean(speed_p95), y_s = sd(speed_p95), f_m = mean(forty), f_s = sd(forty),
+            w_m = mean(combine_weight), w_s = sd(combine_weight), plays = median(plays), r = cor(forty, speed_p95)) |>
+  arrange(match(Position, levels(fit$position))) |>
+  bind_rows(summarise(fit, Position = "All", n = n(), y_m = mean(speed_p95), y_s = sd(speed_p95), f_m = mean(forty),
+                      f_s = sd(forty), w_m = mean(combine_weight), w_s = sd(combine_weight), plays = median(plays),
+                      r = cor(forty, speed_p95))) |>
+  transmute(Position, n,
+            `Game speed (yd/s)` = paste0(fmt(y_m, 2), " (", fmt(y_s, 2), ")"),
+            `40-yard dash (s)`  = paste0(fmt(f_m, 3), " (", fmt(f_s, 3), ")"),
+            `Body mass (lb)`    = paste0(fmt(w_m, 1), " (", fmt(w_s, 1), ")"),
+            `Median plays`      = format(plays, drop0trailing = TRUE),
+            r                   = fmt(r, 2)) |>
+  kable(align = "lrrrrrr",
+        caption = paste0("Table A1. Descriptive statistics for the fit sample (n = ", n, "), by position. Values are means (standard deviations); r is the correlation between the 40-yard dash and game speed within the position."))
+```
+
+```{r figA1, fig.width=9.5, fig.height=3.4, fig.cap=paste0("Figure A1. Boxplots of rookie game speed, 40-yard dash time and body mass by position (fit sample, n = ", n, ").")}
+par(mfrow = c(1, 3), mar = c(4.2, 4.2, 2, 1), las = 1)
+boxplot(speed_p95 ~ position, data = fit, col = "#cde2fb", border = col_ln,
+        xlab = "Position", ylab = "Rookie game speed (yd/s)", main = "Game speed")
+boxplot(forty ~ position, data = fit, col = "#cde2fb", border = col_ln,
+        xlab = "Position", ylab = "40-yard dash (s)", main = "40-yard dash")
+boxplot(combine_weight ~ position, data = fit, col = "#cde2fb", border = col_ln,
+        xlab = "Position", ylab = "Body mass (lb)", main = "Body mass")
+```
+
+Game speed ranges from `r fmt(min(fit$speed_p95), 2)` to `r fmt(max(fit$speed_p95), 2)` yd/s and falls steadily from receivers to offensive linemen. Within each position it is roughly symmetric, with a few low values among tight ends, defensive backs and offensive linemen. The 40-yard dash and body mass rise in the opposite order. Defensive linemen are the most varied group on all three measures, because the group mixes lighter edge rushers with heavier interior linemen (`r fmt(min(fit$combine_weight[fit$position == "DL"]), 0)` to `r fmt(max(fit$combine_weight[fit$position == "DL"]), 0)` lb).
+
+#### 3. Missing values among the candidates
+
+In the fit sample, every candidate predictor is complete except the vertical jump (`r sum(is.na(fit$vertical))` missing) and the broad jump (`r sum(is.na(fit$broad_jump))` missing). The `r nrow(cc)` players with complete values on every candidate are used for the full candidate model and best-subsets screening in Appendix B. The final model uses only complete variables, so it is fitted to all `r n` players.
+
+#### 4. Correlations
+
+```{r tableA2}
+vars <- c(speed_p95 = "Game speed", forty = "40-yard dash", combine_weight = "Body mass", combine_height = "Height",
+          ten_yd_split = "10-yard split", vertical = "Vertical", broad_jump = "Broad jump")
+rm_a2 <- r_cc[names(vars), names(vars)]
+ra2   <- matrix(fmt(rm_a2, 2), nrow(rm_a2), dimnames = list(vars, vars))
+ra2[lower.tri(ra2)] <- ""
+diag(ra2) <- "1"
+kable(ra2[-nrow(ra2), ], align = "r",
+      caption = paste0("Table A2. Correlations among game speed and the main candidate predictors (n = ", nrow(cc), ")."))
+```
+
+Arm length and wingspan correlate `r fmt(r_cc["arm_length", "wing_span"], 2)` with each other and `r fmt(r_cc["speed_p95", "arm_length"], 2)` and `r fmt(r_cc["speed_p95", "wing_span"], 2)` with game speed. Age (r = `r fmt(r_cc["speed_p95", "age"], 2)`) and the NGS athleticism score (r = `r fmt(r_cc["speed_p95", "ngs_athleticism_score"], 2)`) are barely related to game speed. The strong pooled correlations mostly reflect differences between positions: within positions they are much weaker (Table A1), which is why position is kept in every model.
+
+### B. Screening of Predictors
+
+#### 1. The full candidate model
+
+All first-order candidates are first fitted together to the `r nrow(cc)` complete cases: the 40-yard dash, position, body mass, height, 10-yard split, vertical jump, broad jump, arm length, wingspan, hand size, age, draft tier, conference tier, draft class and the NGS athleticism score (`r length(coef(m_full))` coefficients). This model has R² = `r fmt(summary(m_full)$r.squared, 3)`, adjusted R² = `r fmt(summary(m_full)$adj.r.squared, 3)` and $\sqrt{MSE}$ = `r fmt(summary(m_full)$sigma, 3)` yd/s. Only the 40-yard dash, the position indicators, body mass and two draft-tier indicators are significant at the 5% level. Its variance inflation factors show heavy overlap among the size and speed measures: body mass `r fmt(vif_full["weight_c"], 1)`, 40-yard dash `r fmt(vif_full["forty_c"], 1)`, 10-yard split `r fmt(vif_full["ten_yd_split"], 1)`, wingspan `r fmt(vif_full["wing_span"], 1)` and arm length `r fmt(vif_full["arm_length"], 1)`.
+
+#### 2. Best-subsets screening
+
+Best-subsets regression is run on the same `r nrow(cc)` players with the 40-yard dash and the four position indicators forced into every model, because they define the research question. Table B1 lists the best model of each size up to P = 13 coefficients, and Figure B1 plots the criteria for every size.
+
+```{r tableB1}
+labs <- c(weight_c = "Body mass", combine_height = "Height", ten_yd_split = "10-yard split", vertical = "Vertical jump",
+          broad_jump = "Broad jump", arm_length = "Arm length", wing_span = "Wingspan", hand_size = "Hand size",
+          age = "Age", `draft_tierRounds 2-3` = "Rounds 2–3", `draft_tierRounds 4-7` = "Rounds 4–7",
+          draft_tierUndrafted = "Undrafted", power_confTRUE = "Power conference", class2024 = "2024 class",
+          ngs_athleticism_score = "NGS athleticism score")
+terms <- lapply(seq_along(P), function(i) labs[names(which(sma$which[i, -(1:6)]))])
+added <- sapply(seq_along(P), function(i) if (i == 1) terms[[1]] else paste("+", paste(setdiff(terms[[i]], terms[[i - 1]]), collapse = ", ")))
+tibble(P = P, R2 = fmt(sma$rsq, 4), `Adjusted R²` = fmt(sma$adjr2, 4), Cp = fmt(sma$cp, 2), BIC = fmt(sma$bic, 2),
+       `Terms added` = added) |>
+  filter(P <= 13) |>
+  rename(`R²` = R2) |>
+  kable(align = "rrrrrl",
+        caption = paste0("Table B1. Best subsets with the 40-yard dash and position forced in (n = ", nrow(cc), "). P counts all coefficients, including the intercept; the last column gives the terms each model adds to the one above it."))
+```
+
+```{r figB1, fig.width=9.5, fig.height=3.4, fig.cap=paste0("Figure B1. Adjusted R², Mallows' Cp and BIC for the best model of each size (n = ", nrow(cc), "). The dashed line in the Cp panel is Cp = P.")}
+par(mfrow = c(1, 3), mar = c(4.2, 5.6, 2, 1), las = 1)
+plot(P, sma$adjr2, type = "b", pch = 16, col = col_ln, xlab = "P", ylab = "", main = "Adjusted R-squared")
+title(ylab = expression(R[a]^2), line = 4.3)
+plot(P, sma$cp, type = "b", pch = 16, col = col_ln, xlab = "P", ylab = expression(C[p]), main = "Mallows' Cp"); abline(0, 1, lty = 2, col = col_rf)
+plot(P, sma$bic, type = "b", pch = 16, col = col_ln, xlab = "P", ylab = "BIC", main = "BIC")
+```
+
+Body mass enters first and appears in every best subset. BIC picks the `r P[which.min(sma$bic)]`-coefficient model with body mass alone; C~p~ is smallest at P = `r P[which.min(sma$cp)]`, and adjusted R² peaks at P = `r P[which.max(sma$adjr2)]`. The gains beyond body mass are very small (adjusted R² rises from `r fmt(sma$adjr2[1], 4)` to `r fmt(max(sma$adjr2), 4)`), so body mass is kept, and the 10-yard split and draft tier are carried forward as candidates for the refinement step.
+
+#### 3. Multicollinearity
+
+Multicollinearity is checked on the first-order terms of the final model (M1 below), without the squared term, which is related to the 40-yard dash by construction. The generalized variance inflation factors are `r fmt(vif1["forty_c", "GVIF"], 2)` for the 40-yard dash, `r fmt(vif1["position", "GVIF"], 2)` for position (`r fmt(vif1["position", "GVIF^(1/(2*Df))"], 2)` per degree of freedom) and `r fmt(vif1["weight_c", "GVIF"], 2)` for body mass. Body mass exceeds the usual guide of 10 because the 40-yard dash and body mass both differ strongly between positions. Centering reduces the correlation between the 40-yard dash and its square from `r fmt(cor(fit$forty, fit$forty^2), 2)` to `r fmt(cor(fit$forty_c, fit$forty_c^2), 2)`. The overlap inflates the standard errors, but every term in the final model remains significant.
+
+#### 4. Refinement
+
+The screened model (M1) is refined on all `r n` fit-sample players by testing interactions, curved terms and the two shortlisted covariates. Table B2 compares the models and Table B3 gives the partial F tests.
+
+- **M0:** position + body mass (no 40-yard dash)
+- **M1:** 40-yard dash + position + body mass
+- **M2:** M1 + 40-yard dash × position
+- **M3:** M1 + (40-yard dash)² — *final model*
+- **M4:** M3 + 40-yard dash × position
+- **M5:** M3 + (body mass)²
+- **M6:** M3 + body mass × position
+- **M7:** M3 + 10-yard split
+- **M8:** M3 + draft tier
+
+```{r tableB2}
+tibble(Model = ifelse(rownames(crit) == "M3", "M3 (final)", rownames(crit)),
+       p = crit$p, SSE = fmt(crit$SSE, 3), `R²` = fmt(crit$R2, 4), `Adjusted R²` = fmt(crit$Adj_R2, 4),
+       AIC = fmt(crit$AIC, 2), BIC = fmt(crit$BIC, 2), PRESS = fmt(crit$PRESS, 3), MSPR = fmt(crit$MSPR, 4)) |>
+  kable(align = "lrrrrrrrr",
+        caption = paste0("Table B2. Comparison of candidate models (fit sample, n = ", n, "). AIC and BIC use n ln SSE − n ln n + 2p and + p ln n; MSPR is the mean squared prediction error for the 2025 class (n = ", nrow(valid), ")."))
+```
+
+```{r tableB3}
+tibble(Comparison    = names(tests),
+       `Terms added` = c("40-yard dash × position", "(40-yard dash)²", "40-yard dash × position", "(body mass)²",
+                         "body mass × position", "10-yard split", "draft tier", "(40-yard dash)³"),
+       F  = sapply(tests, function(a) fmt(a$F[2], 2)),
+       df = sapply(tests, function(a) paste0(a$Df[2], ", ", a$Res.Df[2])),
+       p  = sapply(tests, function(a) pv(a$`Pr(>F)`[2], FALSE))) |>
+  kable(align = "llrrr", caption = "Table B3. Partial F tests for the refinement step.")
+```
+
+#### 5. Choice of the final model
+
+M3 is chosen as the final model. It has the lowest BIC of all candidates, and its PRESS and MSPR are close to the best values, which belong to models whose extra term is not significant (M7 and M5). The squared 40-yard dash term is significant (p `r pv(tests[["M1 vs. M3"]][["Pr(>F)"]][2])`), and once it is in, none of the interactions or other curved terms add anything.
+
+M8, which adds draft tier, has the lowest AIC and the highest adjusted R², and its draft-tier terms are significant (p `r pv(tests[["M3 vs. M8"]][["Pr(>F)"]][2])`). It is not kept for two reasons. It predicts the 2025 class worse than M3 (MSPR `r fmt(crit["M8", "MSPR"], 3)` vs. `r fmt(crit["M3", "MSPR"], 3)`), which is a sign of overfitting. Draft tier is also decided after the combine, partly on the basis of combine results, so adjusting for it would remove part of the association the study is trying to measure.
+
+The 40-yard dash adds clear information beyond position and body mass: M0, without it, has the worst PRESS and MSPR of all the candidates and a higher BIC than M1 and M3.
+
+### C. Model Validation
+
+The final model, fitted to the 2023 and 2024 classes, is used to predict the game speed of the `r nrow(valid)` rookies in the 2025 class, who played no part in building it. The 2025 class uses the same centering constants (`r fmt(forty_bar, 3)` s and `r fmt(weight_bar, 1)` lb).
+
+```{r figC1, fig.width=6, fig.height=5.6, fig.cap=paste0("Figure C1. Observed against predicted rookie game speed for the 2025 class (n = ", nrow(valid), "). The dashed line marks perfect prediction.")}
+par(mar = c(4.4, 4.4, 1.5, 1), las = 1)
+plot(pred_v, valid$speed_p95, pch = 16, col = col_pt, xlim = c(3, 10.5), ylim = c(3, 10.5),
+     xlab = "Predicted game speed (yd/s)", ylab = "Observed game speed (yd/s)")
+abline(0, 1, lty = 2, col = col_rf)
+```
+
+The mean squared prediction error is MSPR = `r fmt(MSPR, 3)`, against MSE = `r fmt(MSE, 3)` in the fit sample, so typical prediction errors for new players are about `r fmt(100 * (sqrt(MSPR / MSE) - 1), 0)`% larger than the fit suggests ($\sqrt{MSPR}$ = `r fmt(sqrt(MSPR), 3)` vs. $\sqrt{MSE}$ = `r fmt(sm$sigma, 3)` yd/s). The predictions explain `r fmt(100 * R2_pred, 1)`% of the variation in the 2025 rookies' game speed. MSPR is smallest for receivers (`r fmt(mspr_pos["WR"], 3)`) and defensive backs (`r fmt(mspr_pos["DB"], 3)`) and largest for tight ends (`r fmt(mspr_pos["TE"], 3)`) and defensive linemen (`r fmt(mspr_pos["DL"], 3)`). The 2025 defensive linemen are slower than predicted by `r fmt(-bias_pos["DL"], 2)` yd/s on average, and the 2025 tight ends (n = `r sum(valid$position == "TE")`) are faster than predicted by `r fmt(bias_pos["TE"], 2)` yd/s (Figure C1).
+
+Among the candidate models in Table B2, the final model has the second-lowest MSPR (`r fmt(crit["M3", "MSPR"], 4)`); only M5, whose extra term is not significant, is lower (`r fmt(crit["M5", "MSPR"], 4)`). The model without the 40-yard dash (M0) predicts worse (`r fmt(crit["M0", "MSPR"], 3)`), and adding draft tier (M8) also predicts worse (`r fmt(crit["M8", "MSPR"], 3)`).
+
+```{r tableC1}
+se_a <- sqrt(diag(vcov(m_all)))
+dg   <- ifelse(ord == "weight_c", 4, 3)
+tibble(Term = c("Intercept", "F", "F²", "W", "TE", "DB", "DL", "OL", "MSE"),
+       fit_s = c(paste0(fmt(coef(m_final)[ord], dg), " (", fmt(se_f[ord], dg), ")"), fmt(MSE, 3)),
+       val_s = c(paste0(fmt(coef(m_valid)[ord], dg), " (", fmt(se_v[ord], dg), ")"), "—"),
+       all_s = c(paste0(fmt(coef(m_all)[ord], dg), " (", fmt(se_a[ord], dg), ")"), fmt(summary(m_all)$sigma^2, 3))) |>
+  setNames(c("Term", paste0("Fit sample (n = ", n, ")"), paste0("Validation sample (n = ", nrow(valid), ")"),
+             paste0("Combined (n = ", nobs(m_all), ")"))) |>
+  kable(align = "lrrr",
+        caption = "Table C1. Coefficients of the final model fitted to the fit sample, the validation sample and both combined (standard errors in parentheses).")
+```
+
+Refitted to the 2025 class alone, every coefficient keeps its sign. The 40-yard dash terms are weaker and less precise; their differences from the fit-sample estimates are about `r fmt(abs(z_diff["forty_c"]), 1)` (F) and `r fmt(abs(z_diff["I(forty_c^2)"]), 1)` (F²) standard errors of the difference. The defensive-line and offensive-line indicators are larger in 2025, consistent with the slower 2025 linemen. The combined estimates are close to the fit-sample estimates, so the model is considered valid. For future predictions the combined fit (n = `r nobs(m_all)`) may be used.
+
+### D. Residual Diagnostics
+
+Residual plots allow any systematic pattern in the deviations around the fitted model to be identified. All checks below are for the final model (M3) fitted to the `r n` players in the fit sample.
+
+```{r figD1, fig.width=9.5, fig.height=6.8, fig.cap=paste0("Figure D1. Residuals against fitted values, absolute residuals against fitted values, normal Q–Q plot of the residuals, and residuals by position for the final model (n = ", n, "), with lowess smooths (solid) and the expected value of 0 (dashed).")}
+par(mfrow = c(2, 2), mar = c(4.2, 4.4, 2, 1), las = 1)
+plot(yh, e, pch = 16, col = col_pt, xlab = "Fitted value (yd/s)", ylab = "Residual (yd/s)", main = "Residuals vs fitted")
+abline(h = 0, lty = 2, col = col_rf); lines(lowess(yh, e), col = col_ln, lwd = 2)
+plot(yh, abs(e), pch = 16, col = col_pt, xlab = "Fitted value (yd/s)", ylab = "|Residual| (yd/s)", main = "Absolute residuals vs fitted")
+lines(lowess(yh, abs(e)), col = col_ln, lwd = 2)
+qqnorm(e, pch = 16, col = col_pt, main = "Normal Q-Q plot of residuals"); qqline(e, col = col_ln, lwd = 2)
+boxplot(e ~ fit$position, col = "#cde2fb", border = col_ln, xlab = "Position", ylab = "Residual (yd/s)", main = "Residuals by position")
+abline(h = 0, lty = 2, col = col_rf)
+```
+
+```{r figD2, fig.width=9.5, fig.height=6.8, fig.cap=paste0("Figure D2. Residuals against the 40-yard dash, body mass and log(regular-season plays), and residuals by draft class for the final model (n = ", n, ").")}
+par(mfrow = c(2, 2), mar = c(4.2, 4.4, 2, 1), las = 1)
+plot(fit$forty, e, pch = 16, col = col_pt, xlab = "40-yard dash (s)", ylab = "Residual (yd/s)", main = "Residuals vs 40-yard dash")
+abline(h = 0, lty = 2, col = col_rf); lines(lowess(fit$forty, e), col = col_ln, lwd = 2)
+plot(fit$combine_weight, e, pch = 16, col = col_pt, xlab = "Body mass (lb)", ylab = "Residual (yd/s)", main = "Residuals vs body mass")
+abline(h = 0, lty = 2, col = col_rf); lines(lowess(fit$combine_weight, e), col = col_ln, lwd = 2)
+plot(log(fit$plays), e, pch = 16, col = col_pt, xlab = "log(regular-season plays)", ylab = "Residual (yd/s)", main = "Residuals vs playing time")
+abline(h = 0, lty = 2, col = col_rf); lines(lowess(log(fit$plays), e), col = col_ln, lwd = 2)
+boxplot(e ~ fit$class, col = "#cde2fb", border = col_ln, xlab = "Draft class", ylab = "Residual (yd/s)", main = "Residuals by draft class")
+abline(h = 0, lty = 2, col = col_rf)
+```
+
+#### 1. Model Completeness
+
+The residuals scatter randomly around 0 against the fitted values, the 40-yard dash and body mass, and the lowess smooths stay flat (Figures D1 and D2). The squared 40-yard dash term removes the slight bend that the first-order model shows at slow 40-yard dash times, and a cubic term adds nothing (p `r pv(tests[["M3 vs. M3 + cubic"]][["Pr(>F)"]][2])`). Interactions of the 40-yard dash and of body mass with position add nothing either (Table B3). The linearity assumption is reasonably met.
+
+#### 2. Outliers
+
+```{r figD3, fig.width=9.5, fig.height=3.4, fig.cap=paste0("Figure D3. Studentized deleted residuals with the Bonferroni cut-off (±", fmt(t_out, 2), "), leverage with the 2p/n = ", fmt(lev_cut, 3), " guide, and Cook's distance with the 4/n guide, by observation (final model, n = ", n, ").")}
+par(mfrow = c(1, 3), mar = c(4.2, 4.4, 2, 1), las = 1)
+plot(rs, pch = 16, col = col_pt, ylim = c(-1.15, 1.15) * t_out, xlab = "Observation", ylab = "Studentized deleted residual", main = "Outlying Y")
+abline(h = c(-t_out, t_out), lty = 2, col = col_rf)
+plot(h, pch = 16, col = col_pt, xlab = "Observation", ylab = "Leverage", main = "Outlying X")
+abline(h = lev_cut, lty = 2, col = col_rf)
+plot(cook, pch = 16, col = col_pt, xlab = "Observation", ylab = "Cook's distance", main = "Influence")
+abline(h = 4 / n, lty = 2, col = col_rf)
+```
+
+```{r tableD1}
+infl |>
+  slice(1:5) |>
+  transmute(Player = display_name, Pos. = position, `40-yd (s)` = fmt(forty, 2),
+            `Mass (lb)` = combine_weight, Plays = plays, `Speed (yd/s)` = fmt(speed_p95, 2),
+            `Stud. del. resid.` = fmt(rstudent, 2), Leverage = fmt(leverage, 3), `Cook's D` = fmt(cooks_d, 3)) |>
+  kable(align = "llrrrrrrr", caption = paste0("Table D1. Players with the largest Cook's distances in the final model (n = ", n, ")."))
+```
+
+One player is an outlier in Y. `r fit$display_name[out_i]` (`r fit$position[out_i]`, `r tolower(fit$draft_tier[out_i])`, `r fit$plays[out_i]` plays) reaches `r fmt(fit$speed_p95[out_i], 2)` yd/s against a typical offensive-line value of about `r fmt(median(fit$speed_p95[fit$position == "OL"]), 1)` yd/s; his studentized deleted residual (`r fmt(rs[out_i], 2)`) exceeds the Bonferroni cut-off (`r fmt(t_out, 2)`). There is no direct evidence of a recording error, so he is kept and his effect is checked in D.6.
+
+The leverage guide of `r fmt(lev_cut, 3)` is exceeded by `r sum(h > lev_cut)` players. The largest values belong to the slowest and heaviest linemen: `r fit$display_name[lev_o[1]]` (`r fmt(h[lev_o[1]], 3)`; 40-yard dash `r fmt(fit$forty[lev_o[1]], 2)` s), `r fit$display_name[lev_o[2]]` (`r fmt(h[lev_o[2]], 3)`) and `r fit$display_name[lev_o[3]]` (`r fmt(h[lev_o[3]], 3)`). No player is influential: the largest Cook's distance is `r fmt(max(cook), 3)`, which sits at the `r fmt(100 * pf(max(cook), p, n - p), 1)` percentile of the F(`r p`, `r n - p`) distribution, far below its median of `r fmt(qf(0.5, p, n - p), 2)`.
+
+#### 3. Constant Variance
+
+The absolute residuals are larger at low fitted values, which belong to the linemen (Figure D1). The residual standard deviation is `r fmt(sd_pos["WR"], 2)` yd/s for WR, `r fmt(sd_pos["TE"], 2)` for TE, `r fmt(sd_pos["DB"], 2)` for DB, `r fmt(sd_pos["DL"], 2)` for DL and `r fmt(sd_pos["OL"], 2)` for OL. The Breusch–Pagan test on all model terms gives χ²(`r bp_all$parameter`) = `r fmt(bp_all$statistic, 2)` (p `r pv(bp_all$p.value)`); tested against position alone it gives χ²(`r bp_pos$parameter`) = `r fmt(bp_pos$statistic, 2)` (p `r pv(bp_pos$p.value)`), and against the 40-yard dash and body mass terms χ²(`r bp_x$parameter`) = `r fmt(bp_x$statistic, 2)` (p `r pv(bp_x$p.value)`). There is therefore some evidence that the error variance is larger for linemen.
+
+As a remedial check, the model is refitted by weighted least squares, with each player weighted by the inverse of his position's residual variance. The estimates barely change (Table D2), and the squared term remains significant (p `r pv(summary(m_wls)$coefficients["I(forty_c^2)", 4])`). The least squares fit is therefore kept, and inferences for linemen should be read as slightly optimistic.
+
+A Box–Cox analysis of the final model suggests a power of about `r fmt(lam, 2)` for game speed (95% CI `r fmt(lam_ci[1], 2)` to `r fmt(lam_ci[2], 2)`), which mainly reflects the larger spread for linemen. Refitted to squared game speed, the model has nearly equal error variance across positions (Breusch–Pagan test by position p `r pv(bp_sq$p.value)`) and leads to the same conclusions: the 40-yard dash terms are significant (F = `r fmt(a_sq$F[2], 2)` on `r a_sq$Df[2]` and `r a_sq$Res.Df[2]` degrees of freedom, p `r pv(a_sq[["Pr(>F)"]][2])`) and the 40-yard dash × position interaction is not (p `r pv(a_sq_i[["Pr(>F)"]][2])`). It predicts the 2025 class slightly worse (MSPR `r fmt(mspr_sq, 3)` vs. `r fmt(MSPR, 3)`), and its coefficients are no longer in yd/s, so game speed is not transformed. The predictors are not transformed either, because the squared 40-yard dash term removes the only curvature (D.1).
+
+#### 4. Normality
+
+The normal Q–Q plot follows the reference line closely, with a slightly heavy upper tail caused by the outlier described in D.2 (Figure D1). The Shapiro–Wilk test does not reject normality (W = `r fmt(sw$statistic, 3)`, p `r pv(sw$p.value)`), so the normality assumption is reasonable.
+
+#### 5. Independence
+
+Each player contributes one rookie season, so no player appears twice. The players have no natural order of observation, so a sequence plot does not apply. The residuals do not differ between the 2023 and 2024 classes (Welch t = `r fmt(tt$statistic, 2)`, p `r pv(tt$p.value)`). They show a weak negative association with playing time (r = `r fmt(ct$estimate, 2)`, p `r pv(ct$p.value)`): players with many plays run slightly slower than predicted (Figure D2). The independence assumption is reasonable.
+
+#### 6. Sensitivity Analyses
+
+```{r tableD2}
+tibble(Fit    = names(sens),
+       n      = sapply(sens, nobs),
+       F      = sapply(sens, function(m) fmt(coef(m)["forty_c"], 3)),
+       `F²`   = sapply(sens, function(m) fmt(coef(m)["I(forty_c^2)"], 3)),
+       W      = sapply(sens, function(m) fmt(coef(m)["weight_c"], 4)),
+       `p (F²)` = sapply(sens, function(m) pv(summary(m)$coefficients["I(forty_c^2)", 4], FALSE))) |>
+  kable(align = "lrrrrr",
+        caption = "Table D2. Estimates of the 40-yard dash, squared 40-yard dash and body mass coefficients under alternative fits, with the p-value of the squared term.")
+```
+
+The flagged players are the `r length(drop_ids)` with |studentized deleted residual| > 2.5 or Cook's distance > 4/n. Removing them, raising the play minimum or reweighting by position leaves the conclusions unchanged. With each player's average per-play top speed as the response, the two 40-yard dash terms remain jointly significant (F = `r fmt(a_mean$F[2], 2)`, p `r pv(a_mean[["Pr(>F)"]][2])`) but the curvature is not (p `r pv(summary(m_mean)$coefficients["I(forty_c^2)", 4])`): the curvature concerns the speeds players reach on their fastest plays.
+
+Replacing the 40-yard dash by the peak sensor speed recorded during the combine 40-yard dash gives a very similar fit for the `r nrow(fit_pk)` players with sensor data (adjusted R² `r fmt(summary(m_pk_q)$adj.r.squared, 3)` vs. `r fmt(summary(m_fo_q)$adj.r.squared, 3)` for the 40-yard dash time). Both the linear and squared peak-speed terms are significant (p `r pv(p_pk[1])` and p `r pv(p_pk[2])`).
+
+### E. Data Dictionary
+
+Every variable in the six source files is listed below, followed by the variables derived for the analysis. Ranges and missing percentages are computed from the data; tracking ranges for the game files use the 2023 season.
+
+#### 1. `combine_results.csv` (one row per prospect, 510 rows)
+
+| Variable | Type | Units | Description | Observed range | Missing |
+| --- | --- | --- | --- | --- | --- |
+| `draft_year` | Integer | year | Draft class of the prospect | 2023–2025 | 0% |
+| `nfl_id` | Integer (identifier) | — | Unique player identifier; links all files | 55867–59278 | 0% |
+| `combine_position` | Categorical, 5 levels | — | Position group at the combine: WR, TE, DB, DL, OL | — | 0% |
+| `combine_height` | Continuous | in | Standing height | 68.1–80.6 | 0% |
+| `combine_weight` | Continuous | lb | Body mass | 154–374 | 0% |
+| `hand_size` | Continuous | in | Hand span | 8.0–11.6 | 0% |
+| `arm_length` | Continuous | in | Arm length | 28.5–36.9 | 0% |
+| `wing_span` | Continuous | in | Fingertip-to-fingertip span with arms extended | 69.0–88.3 | 0% |
+| `ten_yd_split` | Continuous | s | Time over the first 10 yards of the 40-yard dash | 1.46–1.96 | 16.7% |
+| `forty` | Continuous | s | 40-yard dash time | 4.28–5.48 | 16.9% |
+| `vertical` | Continuous | in | Vertical jump height | 23.0–44.0 | 14.1% |
+| `broad_jump` | Continuous | in | Standing broad jump distance | 93–138 | 17.1% |
+| `three_cone` | Continuous | s | 3-cone drill time | 6.57–8.19 | 64.7% |
+| `short_shuttle` | Continuous | s | 20-yard short shuttle time | 3.93–5.03 | 60.6% |
+| `bench_reps` | Count | repetitions | Repetitions of a 225-lb bench press | 8–39 | 62.4% |
+| `ngs_athleticism_score` | Score | 50–99 | NGS Draft Model athleticism score; estimated for prospects who skip drills | 51–99 | 0% |
+| `ngs_college_production_score` | Score | 50–99 | NGS Draft Model college production score | 50–99 | 0.2% |
+| `ngs_final_score` | Score | 50–99 | NGS Draft Model overall draft score | 52–94 | 0.2% |
+
+#### 2. `players.csv` (one row per prospect, 510 rows)
+
+| Variable | Type | Units | Description | Observed range | Missing |
+| --- | --- | --- | --- | --- | --- |
+| `nfl_id` | Integer (identifier) | — | Unique player identifier | 55867–59278 | 0% |
+| `display_name` | Text | — | Player name | — | 0% |
+| `draft_year` | Integer | year | Draft class | 2023–2025 | 0% |
+| `nfl_position` | Categorical, 17 levels | — | Detailed NFL position (e.g., CB, FS, SS, DE, DT, OLB, T, G, C, TE, WR) | — | 0% |
+| `birth_date` | Date | — | Date of birth | 1997-12-12 to 2004-08-25 | 0% |
+| `college_name` | Text | — | College attended | — | 0% |
+| `college_conference` | Categorical, 21 levels | — | College conference | — | 0% |
+| `draft_round` | Integer | round | Round of selection; missing = undrafted | 1–7 | 24.9% |
+| `draft_pick_within_round` | Integer | pick | Pick number within the round; missing = undrafted | 1–43 | 24.9% |
+| `draft_overall_pick` | Integer | pick | Overall pick number; missing = undrafted | 3–257 | 24.9% |
+
+#### 3. `combine_tracking.csv` (one row per sensor reading, 463,189 rows)
+
+| Variable | Type | Units | Description | Observed range | Missing |
+| --- | --- | --- | --- | --- | --- |
+| `draft_year` | Integer | year | Draft class | 2023–2025 | 0% |
+| `event_id` | Text (identifier) | — | Unique identifier of one drill repetition | 6,310 values | 0% |
+| `nfl_id` | Integer (identifier) | — | Player identifier | 55867–59278 | 0% |
+| `entity_type` | Categorical, 2 levels | — | What is tracked: PLAYER or BALL | — | 0% |
+| `time` | Timestamp | — | Date and time of the reading; readings are 0.1 s apart | 2023–2025 combines | 0% |
+| `drill_type` | Categorical, 9 levels | — | Drill family: 40-yard dash, short shuttle, 3-cone, or skill drills for DB, DL, LB, OL, TE or WR | — | 0% |
+| `drill_name` | Categorical, 56 levels | — | Specific drill (e.g., GAUNTLET_DRILL, PASS_RUSH_DRILL) | — | 0% |
+| `attempt` | Integer | — | Repetition number of the drill | 1–17 | 0% |
+| `x` | Continuous | yd | Position along the long axis of the field | 1.3–103.9 | 0% |
+| `y` | Continuous | yd | Position across the field | −11.5–66.3 | 0% |
+| `s` | Continuous | yd/s | Speed | 0–25.8 (values above about 12 occur only in skill drills and are sensor errors) | 0% |
+| `a` | Continuous | yd/s² | Acceleration | 0–44.6 | 0% |
+| `dis` | Continuous | yd | Distance moved since the previous reading | 0–45.3 | 0% |
+| `dir` | Continuous | degrees | Direction of motion | 0–360 | 0% |
+
+#### 4. `game_tracking_2023.csv`, `game_tracking_2024.csv`, `game_tracking_2025.csv` (one row per reading of one prospect during one play)
+
+| Variable | Type | Units | Description | Observed range (2023) | Missing (2023) |
+| --- | --- | --- | --- | --- | --- |
+| `game_id` | Integer (identifier) | — | Game identifier: game date (YYYYMMDD) followed by a 2-digit number | 2023080351–2024021100 | 0% |
+| `play_id` | Integer (identifier) | — | Play number; unique only together with `game_id` | 54–5196 | 0% |
+| `nfl_id` | Integer (identifier) | — | Player identifier | 55867–56662 | 0% |
+| `time` | Timestamp | — | Date and time of the reading; readings are 0.1 s apart | Aug 2023–Feb 2024 | 0% |
+| `x` | Continuous | yd | Position along the long axis of the field | −5.9–126.7 | 0% |
+| `y` | Continuous | yd | Position across the field | −7.3–61.2 | 0% |
+| `s` | Continuous | yd/s | Speed | 0–12.7 | 0% |
+| `a` | Continuous | yd/s² | Acceleration | 0–18.3 | 0% |
+| `dis` | Continuous | yd | Distance moved since the previous reading | 0–3.4 | 0% |
+| `o` | Continuous | degrees | Orientation: the direction the player faces | 0–360 | 0% |
+| `dir` | Continuous | degrees | Direction of motion | 0–360 | 0% |
+| `event` | Categorical, 44 levels | — | Event on that frame (e.g., ball_snap, pass_forward, tackle); blank when nothing happens | — | 93.4% (no event) |
+
+#### 5. Derived analysis variables (`rookie_speed_analysis.csv`, one row per rookie)
+
+The analysis file is built by `build_rookie_speed_data.R` and holds one row per rookie with at least one regular-season play. It carries every column of E.1 and E.2 plus the variables below.
+
+| Variable | Type | Units | Definition |
+| --- | --- | --- | --- |
+| `games` | Count | games | Regular-season rookie games with at least one tracked play |
+| `plays` | Count | plays | Regular-season rookie plays tracked |
+| `speed_p95` | Continuous | yd/s | **Response (Y):** 95th percentile of per-play top speed over regular-season rookie plays |
+| `speed_mean` | Continuous | yd/s | Average per-play top speed; alternative response |
+| `peak_speed_40` | Continuous | yd/s | Highest sensor speed across the player's combine 40-yard dash repetitions |
+| `position` | Categorical, 5 levels | — | `combine_position` as a factor, with WR as the reference level |
+| `age` | Continuous | years | Age on March 1 of the draft year |
+| `draft_tier` | Categorical, 4 levels | — | Round 1, Rounds 2–3, Rounds 4–7 or Undrafted, from `draft_round` |
+| `power_conf` | Binary | — | TRUE for the SEC, Big Ten, ACC, Big 12 and Pac-12 |
+| `sample` | Categorical, 2 levels | — | `fit` for the 2023 and 2024 classes, `validation` for the 2025 class |
+| `forty_c`, `weight_c` | Continuous | s, lb | 40-yard dash time and body mass minus their fit-sample means (created in this file) |
+| `class` | Categorical | — | `draft_year` as a factor (created in this file) |
+
+### F. R Code
+
+```{r code, ref.label=knitr::all_labels(), echo=TRUE, eval=FALSE}
+```
