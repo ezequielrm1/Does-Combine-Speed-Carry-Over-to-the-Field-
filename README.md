@@ -93,8 +93,6 @@ The unit of analysis is one player in his rookie regular season. Preseason and p
     └── fig2_gain_per_tenth_second.png
 ```
 
-> **Viewing the report:** GitHub shows `.html` files as source code. Download `NFL_Combine_Speed_Final_Report.html` and open it in a browser, or turn on GitHub Pages for this repository.
-
 ### `build_rookie_speed_data.R`
 
 1. Reads the 2023–2025 game tracking files (only `game_id`, `play_id`, `nfl_id` and speed `s`).
